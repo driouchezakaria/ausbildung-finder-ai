@@ -281,14 +281,21 @@ else:
         st.markdown("**Required Streamlit secrets**")
         st.code('''[google_oauth]\nclient_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"\nclient_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"''', language="toml")
         st.markdown("**Then:** create a Google OAuth Web application, add this authorized redirect URI:\n`" + APP_URL + "`\nEnable the Gmail API, then add the two values above in Streamlit Cloud → App settings → Secrets.")
-        if st.button("Connect Gmail", type="primary"):
+          if st.button("Connect Gmail", type="primary"):
             try:
                 from google_auth_oauthlib.flow import Flow
-                flow = Flow.from_client_config(gmail_oauth_config(), scopes=GMAIL_SCOPES)
+                flow = Flow.from_client_config(
+                    gmail_oauth_config(),
+                    scopes=GMAIL_SCOPES
+                )
                 flow.redirect_uri = APP_URL
-                auth_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
+                auth_url, state = flow.authorization_url(
+                    access_type="offline",
+                    include_granted_scopes="true",
+                    prompt="consent"
+                )
                 st.session_state.gmail_oauth_state = state
-               st.markdown(f"[Continue to Google]({auth_url})")
+                st.markdown(f"[Continue to Google]({auth_url})")
             except Exception as exc:
                 st.error("Google OAuth is not configured yet. Add the secrets shown above first.")
                 st.caption(str(exc))
