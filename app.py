@@ -288,7 +288,7 @@ else:
                 flow.redirect_uri = APP_URL
                 auth_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
                 st.session_state.gmail_oauth_state = state
-                st.link_button("Continue to Google", auth_url)
+               st.markdown(f"[Continue to Google]({auth_url})")
             except Exception as exc:
                 st.error("Google OAuth is not configured yet. Add the secrets shown above first.")
                 st.caption(str(exc))
