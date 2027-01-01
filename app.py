@@ -175,11 +175,14 @@ def start_oauth():
 
     state = make_signed_state()
 
+    code_verifier = pysecrets.token_urlsafe(64)
+    st.session_state.gmail_code_verifier = code_verifier
+
     flow = Flow.from_client_config(
         oauth_client_config(),
         scopes=GMAIL_SCOPES,
         state=state,
-        autogenerate_code_verifier=True
+        code_verifier=code_verifier
     )
 
     flow.redirect_uri = APP_URL
@@ -190,7 +193,6 @@ def start_oauth():
         prompt="consent"
     )
 
-    st.session_state.gmail_code_verifier = flow.code_verifier
     return auth_url
 
 
