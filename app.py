@@ -139,18 +139,11 @@ def complete_oauth_callback():
     try:
         from google_auth_oauthlib.flow import Flow
         
-        code_verifier = st.session_state.get("gmail_code_verifier")
-
-        if not code_verifier:
-            raise ValueError(
-                "Missing Gmail OAuth code verifier. Please reconnect."
-            )
 
         flow = Flow.from_client_config(
             oauth_client_config(),
             scopes=GMAIL_SCOPES,
             state=returned_state,
-            code_verifier=code_verifier
         )
 
         flow.redirect_uri = APP_URL
@@ -158,7 +151,6 @@ def complete_oauth_callback():
         
         creds = flow.credentials
         st.session_state.gmail_credentials_json = creds.to_json() 
-        st.session_state.gmail_code_verifier = None
         st.session_state.gmail_notice = (
             "Gmail connected successfully. You can create drafts and review recent messages."
         )
@@ -175,14 +167,10 @@ def start_oauth():
 
     state = make_signed_state()
 
-    code_verifier = pysecrets.token_urlsafe(64)
-    st.session_state.gmail_code_verifier = code_verifier
-
     flow = Flow.from_client_config(
         oauth_client_config(),
         scopes=GMAIL_SCOPES,
-        state=state,
-        code_verifier=code_verifier
+        state=state
     )
 
     flow.redirect_uri = APP_URL
