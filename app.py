@@ -1,6 +1,11 @@
 import base64
 import csv
+import hashlib
+import hmac
 import io
+import json
+import secrets as pysecrets
+import time
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from urllib.parse import urlencode
@@ -8,15 +13,15 @@ from urllib.parse import urlencode
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Ausbildung Finder AI", page_icon="🇩🇪", layout="wide")
+st.set_page_config(page_title="DE Ausbildung Finder AI 5.5", page_icon="🇩🇪", layout="wide")
 
+APP_URL = "https://ausbildung-finder-ai-qdvktmehaxmkhseqlvdyjw.streamlit.app/"
 API_URL = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs"
-HEADERS = {"X-API-Key": "jobboerse-jobsuche"}
+API_HEADERS = {"X-API-Key": "jobboerse-jobsuche"}
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
 ]
-APP_URL = "https://ausbildung-finder-ai-qdvktmehaxmkhseqlvdyjw.streamlit.app/"
 FIELDS = {
     "Koch / Köchin": "Koch Ausbildung",
     "Hotelfachmann / Hotelfachfrau": "Hotelfachmann Ausbildung",
@@ -26,15 +31,139 @@ FIELDS = {
     "Bäcker/in": "Bäcker Ausbildung",
     "Konditor/in": "Konditor Ausbildung",
 }
-CITIES = ["All Germany", "Berlin", "Hamburg", "München", "Frankfurt", "Köln", "Bonn", "Stuttgart", "Düsseldorf", "Leipzig", "Dortmund", "Hannover", "Nürnberg", "Other"]
-STATUSES = ["Not contacted", "Ready to review", "Applied", "Reply received", "Interview", "Rejected", "Closed"]
+CITIES = [
+    "All Germany", "Berlin", "Hamburg", "München", "Frankfurt", "Köln", "Bonn",
+    "Stuttgart", "Düsseldorf", "Leipzig", "Dortmund", "Hannover", "Nürnberg", "Other",
+]
+STATUSES = ["To review", "Ready to apply", "Draft created", "Applied", "Reply received", "Interview", "Rejected", "Closed"]
+CSV_COLUMNS = ["id", "title", "company", "location", "published", "status", "notes", "url", "contact_email"]
 
-for key, default in [("saved_jobs", {}), ("last_results", []), ("gmail_credentials", None), ("gmail_state", None), ("gmail_oauth_state", None)]:
+for key, default in {
+    "saved_jobs": {},
+    "last_results": [],
+    "gmail_credentials_json": None,
+    "gmail_connected_email": None,
+    "gmail_notice": None,
+}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
 
+def get_secret_config():
+    try:
+        oauth = st.secrets["google_oauth"]
+        app_cfg = st.secrets["app"]
+        return oauth["client_id"], oauth["client_secret"], app_cfg["oauth_state_secret"]
+    except Exception as exc:
+        raise RuntimeError(
+            "Streamlit Secrets are incomplete. Add [google_oauth] client_id/client_secret and [app] oauth_state_secret."
+        ) from exc
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def make_signed_state() -> str:
+    _, _, secret = get_secret_config()
+    payload = f"{pysecrets.token_urlsafe(24)}.{int(time.time())}"
+    signature = hmac.new(str(secret).encode(), payload.encode(), hashlib.sha256).digest()
+    return b64url(payload.encode()) + "." + b64url(signature)
+
+
+def validate_signed_state(state: str) -> bool:
+    try:
+        _, _, secret = get_secret_config()
+        encoded_payload, encoded_signature = state.split(".", 1)
+        payload = base64.urlsafe_b64decode(encoded_payload + "=" * (-len(encoded_payload) % 4)).decode()
+        signature = base64.urlsafe_b64decode(encoded_signature + "=" * (-len(encoded_signature) % 4))
+        expected = hmac.new(str(secret).encode(), payload.encode(), hashlib.sha256).digest()
+        nonce, issued_at = payload.rsplit(".", 1)
+        age = int(time.time()) - int(issued_at)
+        return bool(nonce) and 0 <= age <= 900 and hmac.compare_digest(signature, expected)
+    except Exception:
+        return False
+
+
+def oauth_client_config():
+    client_id, client_secret, _ = get_secret_config()
+    return {"web": {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "redirect_uris": [APP_URL],
+    }}
+
+
+def credentials_from_session():
+    raw = st.session_state.get("gmail_credentials_json")
+    if not raw:
+        return None
+    from google.oauth2.credentials import Credentials
+    return Credentials.from_authorized_user_info(json.loads(raw), GMAIL_SCOPES)
+
+
+def gmail_service():
+    creds = credentials_from_session()
+    if creds is None:
+        raise RuntimeError("Gmail is not connected. Connect it from Gmail & Settings.")
+    if creds.expired and creds.refresh_token:
+        from google.auth.transport.requests import Request
+        creds.refresh(Request())
+        st.session_state.gmail_credentials_json = creds.to_json()
+    if not creds.valid:
+        raise RuntimeError("Gmail authorization expired. Disconnect and connect Gmail again.")
+    from googleapiclient.discovery import build
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def complete_oauth_callback():
+    code = st.query_params.get("code")
+    returned_state = st.query_params.get("state")
+    oauth_error = st.query_params.get("error")
+    if oauth_error:
+        st.session_state.gmail_notice = f"Google authorization was cancelled or denied: {oauth_error}"
+        st.query_params.clear()
+        return
+    if not code and not returned_state:
+        return
+    if not code or not returned_state:
+        st.session_state.gmail_notice = "Google returned an incomplete authorization response. Start Connect Gmail again."
+        st.query_params.clear()
+        return
+    if not validate_signed_state(returned_state):
+        st.session_state.gmail_notice = "OAuth state validation failed or expired. Start Connect Gmail again."
+        st.query_params.clear()
+        return
+    try:
+        from google_auth_oauthlib.flow import Flow
+        flow = Flow.from_client_config(oauth_client_config(), scopes=GMAIL_SCOPES, state=returned_state)
+        flow.redirect_uri = APP_URL
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        st.session_state.gmail_credentials_json = creds.to_json()
+        st.session_state.gmail_notice = "Gmail connected successfully. You can create drafts and review recent messages."
+    except Exception:
+        st.session_state.gmail_notice = "Google authorization could not be completed. Check the redirect URI, Gmail API, and OAuth client settings."
+    finally:
+        st.query_params.clear()
+
+
+def start_oauth():
+    from google_auth_oauthlib.flow import Flow
+    state = make_signed_state()
+    flow = Flow.from_client_config(oauth_client_config(), scopes=GMAIL_SCOPES, state=state)
+    flow.redirect_uri = APP_URL
+    auth_url, _ = flow.authorization_url(
+        access_type="offline", include_granted_scopes="true", prompt="consent"
+    )
+    return auth_url
+
+
 def first_value(obj, keys, default=""):
+    if not isinstance(obj, dict):
+        return default
     for key in keys:
         value = obj.get(key)
         if value not in (None, "", []):
@@ -52,18 +181,18 @@ def job_location(job):
     work = job.get("arbeitsort")
     if isinstance(work, dict):
         place = first_value(work, ["ort", "region"], place)
-    return place
+    return str(place)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
 def search_jobs(field, location, max_results):
     results, page_size = [], 25
-    pages = (max_results + page_size - 1) // page_size
+    pages = min(8, (max_results + page_size - 1) // page_size)
     for page in range(1, pages + 1):
         params = {"was": field, "angebotsart": 4, "page": page, "size": page_size, "pav": "false"}
         if location and location not in ("All Germany", "Other"):
             params["wo"] = location
-        response = requests.get(API_URL, headers=HEADERS, params=params, timeout=30)
+        response = requests.get(API_URL, headers=API_HEADERS, params=params, timeout=25)
         response.raise_for_status()
         data = response.json()
         batch = data.get("ergebnisliste", data.get("stellenangebote", []))
@@ -79,227 +208,244 @@ def search_jobs(field, location, max_results):
 
 def normalize_job(job):
     ref = str(first_value(job, ["referenznummer", "refnr", "hashId", "id"], ""))
-    title = first_value(job, ["stellenangebotsTitel", "titel", "beruf"], "Ausbildung opportunity")
-    company = first_value(job, ["firma", "arbeitgeber"], "Company not specified")
-    published = first_value(job, ["datumErsteVeroeffentlichung", "aktuelleVeroeffentlichungsdatum"], "Not specified")
-    url = first_value(job, ["externeUrl", "arbeitsagenturUrl"], "")
+    title = str(first_value(job, ["stellenangebotsTitel", "titel", "beruf"], "Ausbildung opportunity"))
+    company = str(first_value(job, ["firma", "arbeitgeber"], "Company not specified"))
+    published = str(first_value(job, ["datumErsteVeroeffentlichung", "aktuelleVeroeffentlichungsdatum"], "Not specified"))
+    url = str(first_value(job, ["externeUrl", "arbeitsagenturUrl"], ""))
     if not url and ref:
         url = "https://www.arbeitsagentur.de/jobsuche/suche?" + urlencode({"was": title})
-    return {"id": ref or f"{company}|{title}|{job_location(job)}", "title": title, "company": company,
-            "location": job_location(job), "published": published, "url": url}
+    return {"id": ref or f"{company}|{title}|{job_location(job)}", "title": title,
+            "company": company, "location": job_location(job), "published": published, "url": url}
 
 
 def csv_bytes(rows):
-    output = io.StringIO()
-    columns = ["id", "title", "company", "location", "published", "status", "notes", "url"]
-    writer = csv.DictWriter(output, fieldnames=columns)
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: row.get(k, "") for k in columns})
-    return output.getvalue().encode("utf-8-sig")
+        writer.writerow({key: row.get(key, "") for key in CSV_COLUMNS})
+    return out.getvalue().encode("utf-8-sig")
 
 
-def gmail_service():
-    from googleapiclient.discovery import build
-    creds = st.session_state.gmail_credentials
-    if not creds:
-        return None
-    if creds.expired and creds.refresh_token:
-        from google.auth.transport.requests import Request
-        creds.refresh(Request())
-        st.session_state.gmail_credentials = creds
-    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+def parse_csv_upload(upload):
+    decoded = upload.getvalue().decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(decoded))
+    imported = {}
+    for row in reader:
+        item_id = (row.get("id") or "").strip()
+        if not item_id:
+            continue
+        imported[item_id] = {key: row.get(key, "") for key in CSV_COLUMNS}
+        if imported[item_id].get("status") not in STATUSES:
+            imported[item_id]["status"] = "To review"
+    return imported
 
 
-def gmail_oauth_config():
-    cfg = st.secrets["google_oauth"]
-    return {"web": {
-        "client_id": cfg["client_id"],
-        "client_secret": cfg["client_secret"],
-        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-        "token_uri": "https://oauth2.googleapis.com/token",
-        "redirect_uris": [APP_URL],
-    }}
-
-
-def make_gmail_draft(service, recipient, subject, body):
+def create_gmail_draft(service, recipient, subject, body):
     message = MIMEText(body, "plain", "utf-8")
     message["to"] = recipient
     message["subject"] = subject
-    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
+    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
     return service.users().drafts().create(userId="me", body={"message": {"raw": raw}}).execute()
 
 
-# Handle Google's OAuth redirect after the user approves access.
-if st.query_params.get("code") and st.session_state.gmail_oauth_state:
-    try:
-        from google_auth_oauthlib.flow import Flow
-        flow = Flow.from_client_config(gmail_oauth_config(), scopes=GMAIL_SCOPES, state=st.session_state.gmail_oauth_state)
-        flow.redirect_uri = APP_URL
-        flow.fetch_token(code=st.query_params["code"])
-        st.session_state.gmail_credentials = flow.credentials
-        st.session_state.gmail_oauth_state = None
-        st.query_params.clear()
-        st.success("Gmail connected. You can now create drafts and review recent inbox messages.")
-    except Exception as exc:
-        st.error("Gmail authorization could not be completed. Check the Google OAuth setup and redirect URL.")
-        st.caption(str(exc))
+def show_notice():
+    notice = st.session_state.get("gmail_notice")
+    if notice:
+        st.info(notice)
+        st.session_state.gmail_notice = None
 
-st.title("🇩🇪 Ausbildung Finder AI")
-st.caption("Find Ausbildung opportunities across Germany · Target intake: 2027")
+
+# Process callback before rendering navigation. OAuth state is signed and time-limited,
+# so the callback does not depend on Streamlit session_state surviving Google's redirect.
+complete_oauth_callback()
+
+st.title("🇩🇪 DE Ausbildung Finder AI 5.5")
+st.caption("Germany-wide Ausbildung search · Target intake: 2027 · Gmail drafts only")
+show_notice()
 
 with st.sidebar:
     st.title("Navigation")
     page = st.radio("Menu", ["Dashboard", "Find opportunities", "My applications", "Gmail & Settings"])
     st.divider()
-    st.caption("Search source: Bundesagentur für Arbeit")
+    st.caption("Vacancy source: Bundesagentur für Arbeit")
 
 if page == "Dashboard":
-    st.header("Dashboard")
     saved = list(st.session_state.saved_jobs.values())
-    a, b, c = st.columns(3)
-    a.metric("Target year", "2027")
-    b.metric("Saved Ausbildung offers", len(saved))
-    c.metric("Applications marked as sent", sum(x.get("status") == "Applied" for x in saved))
-    st.info("This app focuses on Ausbildung vacancies, not ordinary jobs. Search, save relevant training offers, and track each application.")
-    st.caption("Review each employer's application instructions. Emails are prepared as Gmail drafts for your approval; the app does not send bulk messages.")
+    st.header("Dashboard")
+    a, b, c, d = st.columns(4)
+    a.metric("Target intake", "2027")
+    b.metric("Saved offers", len(saved))
+    c.metric("Applications marked sent", sum(x.get("status") == "Applied" for x in saved))
+    d.metric("Replies recorded", sum(x.get("status") == "Reply received" for x in saved))
+    st.info("Search Ausbildung vacancies, save suitable offers, track each application, and prepare individual Gmail drafts for your review.")
+    st.markdown("**Important:** Search results are not guaranteed to be for 2027. Check the start date and employer requirements on every original listing.")
+    st.markdown("The app never sends emails automatically or in bulk. You review and send each message yourself in Gmail.")
 
 elif page == "Find opportunities":
     st.header("🔎 Find Ausbildung opportunities")
     with st.form("search_form"):
-        a, b = st.columns(2)
-        specialty_label = a.selectbox("Ausbildung field", list(FIELDS.keys()))
-        region = b.selectbox("Location", CITIES)
-        if region == "Other":
-            region = st.text_input("Enter German city or region")
-        max_results = st.select_slider("Maximum results to retrieve", options=[25, 50, 75, 100], value=50)
-        submitted = st.form_submit_button("Search Ausbildung offers", type="primary")
+        left, right = st.columns(2)
+        specialty = left.selectbox("Ausbildung field", list(FIELDS))
+        region = right.selectbox("Location", CITIES)
+        custom_region = st.text_input("German city or region", disabled=region != "Other", placeholder="e.g. Freiburg")
+        limit = st.select_slider("Maximum results", options=[25, 50, 75, 100, 150, 200], value=50)
+        submitted = st.form_submit_button("Search real vacancies", type="primary")
     if submitted:
-        try:
-            with st.spinner("Searching the German job database..."):
-                raw = search_jobs(FIELDS[specialty_label], region, max_results)
-                st.session_state.last_results = [normalize_job(j) for j in raw]
-            st.success(f"Retrieved {len(st.session_state.last_results)} results. Check each listing to confirm it is an Ausbildung starting in 2027.")
-        except requests.RequestException as exc:
-            st.error("Could not connect to the employment database. Please try again later.")
-            st.caption(str(exc))
-        except (ValueError, TypeError, KeyError) as exc:
-            st.error("The job database returned an unexpected response.")
-            st.caption(str(exc))
+        actual_region = custom_region.strip() if region == "Other" else region
+        if region == "Other" and not actual_region:
+            st.error("Enter a German city or region, or choose another location.")
+        else:
+            try:
+                with st.spinner("Searching Bundesagentur für Arbeit..."):
+                    raw = search_jobs(FIELDS[specialty], actual_region, limit)
+                    normalized = [normalize_job(x) for x in raw]
+                    unique = {x["id"]: x for x in normalized}
+                    st.session_state.last_results = list(unique.values())
+                st.success(f"Found {len(st.session_state.last_results)} listings. Verify each offer's Ausbildung start date and details.")
+            except requests.RequestException:
+                st.error("The employment database could not be reached. Please try again later.")
+            except (ValueError, TypeError, KeyError, AttributeError):
+                st.error("The employment database returned an unexpected response. Try another search later.")
     if st.session_state.last_results:
         st.subheader("Search results")
-        for i, item in enumerate(st.session_state.last_results):
+        for index, item in enumerate(st.session_state.last_results):
             with st.container(border=True):
                 st.markdown(f"**{item['title']}**")
                 st.write(f"🏢 {item['company']} · 📍 {item['location']}")
                 st.caption(f"Published: {item['published']} · Reference: {item['id']}")
-                left, right = st.columns([1, 3])
-                if left.button("Save opportunity", key=f"save_{i}"):
-                    st.session_state.saved_jobs[item["id"]] = {**item, "status": "Ready to review", "notes": ""}
+                col1, col2 = st.columns([1, 3])
+                if col1.button("Save offer", key=f"save_{index}"):
+                    st.session_state.saved_jobs[item["id"]] = {
+                        **item, "status": "To review", "notes": "", "contact_email": ""
+                    }
                     st.toast("Saved to My applications")
                 if item["url"]:
-                    right.link_button("Open vacancy", item["url"])
-        st.download_button("Download search results (CSV)", csv_bytes([{**x, "status": "Not contacted", "notes": ""} for x in st.session_state.last_results]), "ausbildung_search_results.csv", "text/csv")
+                    col2.link_button("Open original vacancy", item["url"])
+        st.download_button("Export search results (CSV)", csv_bytes([
+            {**x, "status": "To review", "notes": "", "contact_email": ""} for x in st.session_state.last_results
+        ]), "ausbildung_search_results.csv", "text/csv")
     else:
-        st.caption("Choose an Ausbildung field and location, then search.")
+        st.caption("Choose a field and location, then search. Search results are sourced from the German Federal Employment Agency API.")
 
 elif page == "My applications":
     st.header("📋 My applications")
+    with st.expander("Import a previously exported application tracker"):
+        upload = st.file_uploader("Choose your CSV tracker", type=["csv"], key="tracker_upload")
+        if upload and st.button("Import tracker", type="primary"):
+            try:
+                imported = parse_csv_upload(upload)
+                st.session_state.saved_jobs.update(imported)
+                st.success(f"Imported {len(imported)} applications.")
+            except Exception:
+                st.error("Could not read this CSV. Upload a tracker exported by this app.")
     saved = list(st.session_state.saved_jobs.values())
     if not saved:
-        st.info("No saved opportunities yet. Go to Find opportunities and save Ausbildung offers you want to review.")
+        st.info("No saved offers yet. Open Find opportunities and save relevant vacancies.")
     else:
-        st.write(f"Saved opportunities: **{len(saved)}**")
+        st.caption("Update each application below. Export your tracker regularly because Streamlit session data may reset.")
         for item in saved:
             with st.container(border=True):
-                st.markdown(f"**{item['company']} — {item['title']}**")
-                st.caption(f"{item['location']} · Published: {item['published']}")
-                idx = STATUSES.index(item.get("status", "Ready to review")) if item.get("status", "Ready to review") in STATUSES else 1
-                st.session_state.saved_jobs[item["id"]]["status"] = st.selectbox("Application status", STATUSES, index=idx, key=f"status_{item['id']}")
-                st.session_state.saved_jobs[item["id"]]["notes"] = st.text_area("Notes", value=item.get("notes", ""), key=f"notes_{item['id']}", height=70)
-                if item["url"]:
-                    st.link_button("Open vacancy", item["url"])
-                st.markdown("**Prepare an individual application email**")
-                recipient = st.text_input("Employer email address", key=f"recipient_{item['id']}", placeholder="bewerbung@example.de")
-                applicant_name = st.text_input("Your name", key=f"name_{item['id']}", placeholder="Your full name")
-                draft_body = (
-                    f"Sehr geehrte Damen und Herren,\n\n"
-                    f"hiermit bewerbe ich mich mit großem Interesse um einen Ausbildungsplatz als {item['title']}. "
-                    f"Ihr Unternehmen, {item['company']}, ist für mich besonders interessant.\n\n"
-                    f"Gerne sende ich Ihnen meine Bewerbungsunterlagen zu und freue mich über die Möglichkeit, "
-                    f"mich persönlich vorzustellen.\n\nMit freundlichen Grüßen\n{applicant_name or '[Ihr Name]'}"
+                st.markdown(f"**{item.get('company', 'Company')} — {item.get('title', 'Ausbildung')}**")
+                st.caption(f"{item.get('location', '')} · Published: {item.get('published', 'Not specified')}")
+                item_id = item["id"]
+                current_status = item.get("status", "To review")
+                status_index = STATUSES.index(current_status) if current_status in STATUSES else 0
+                st.session_state.saved_jobs[item_id]["status"] = st.selectbox(
+                    "Application status", STATUSES, index=status_index, key=f"status_{item_id}"
                 )
-                with st.expander("Review email text"):
-                    edited_body = st.text_area("Email body (German)", value=draft_body, key=f"body_{item['id']}", height=220)
-                else_placeholder = None
-                if st.button("Create Gmail draft", key=f"draft_{item['id']}", disabled=not bool(st.session_state.gmail_credentials)):
-                    if not recipient or "@" not in recipient:
-                        st.error("Enter the employer's email address first.")
-                    elif not applicant_name.strip():
-                        st.error("Enter your name before creating the draft.")
-                    else:
-                        try:
-                            service = gmail_service()
-                            make_gmail_draft(service, recipient, f"Bewerbung um einen Ausbildungsplatz – {item['title']}", st.session_state.get(f"body_{item['id']}", draft_body))
-                            st.success("Gmail draft created. Open Gmail to review and send it yourself.")
-                        except Exception as exc:
-                            st.error("Could not create the Gmail draft. Check the Gmail connection.")
-                            st.caption(str(exc))
-                if not st.session_state.gmail_credentials:
-                    st.caption("Connect Gmail in Gmail & Settings to enable draft creation.")
+                st.session_state.saved_jobs[item_id]["contact_email"] = st.text_input(
+                    "Employer email", value=item.get("contact_email", ""), key=f"email_{item_id}", placeholder="Use the address from the employer's official website"
+                )
+                st.session_state.saved_jobs[item_id]["notes"] = st.text_area(
+                    "Notes", value=item.get("notes", ""), key=f"notes_{item_id}", height=75
+                )
+                if item.get("url"):
+                    st.link_button("Open vacancy", item["url"])
+                with st.expander("Prepare an individual German application draft"):
+                    applicant = st.text_input("Your full name", key=f"applicant_{item_id}")
+                    role = item.get("title", "Ausbildungsplatz")
+                    default_body = (
+                        "Sehr geehrte Damen und Herren,\n\n"
+                        f"hiermit bewerbe ich mich mit großem Interesse um einen Ausbildungsplatz als {role}. "
+                        f"Ihr Unternehmen {item.get('company', '')} interessiert mich besonders.\n\n"
+                        "Gerne sende ich Ihnen meine Bewerbungsunterlagen zu und freue mich über Ihre Rückmeldung.\n\n"
+                        f"Mit freundlichen Grüßen\n{applicant or '[Vor- und Nachname]'}"
+                    )
+                    body = st.text_area("Email text (German — review and edit)", value=default_body, key=f"draft_body_{item_id}", height=190)
+                    if st.button("Create Gmail draft", key=f"create_draft_{item_id}", disabled=not bool(st.session_state.gmail_credentials_json)):
+                        recipient = item.get("contact_email", "").strip()
+                        if not recipient or "@" not in recipient:
+                            st.error("Add the employer's email address first.")
+                        elif not applicant.strip():
+                            st.error("Enter your name first.")
+                        else:
+                            try:
+                                service = gmail_service()
+                                create_gmail_draft(service, recipient, f"Bewerbung um einen Ausbildungsplatz – {role}", body)
+                                st.session_state.saved_jobs[item_id]["status"] = "Draft created"
+                                st.success("Draft created in Gmail. Open Gmail to review it and send it yourself if everything is correct.")
+                            except Exception:
+                                st.error("Could not create the Gmail draft. Reconnect Gmail from Gmail & Settings.")
         st.download_button("Export application tracker (CSV)", csv_bytes(list(st.session_state.saved_jobs.values())), "my_ausbildung_applications.csv", "text/csv")
-        st.caption("Saved opportunities currently live in this browser session. Export your tracker regularly; Gmail drafts remain in your Gmail account.")
 
 else:
     st.header("✉️ Gmail & Settings")
-    st.write("Target year: **2027** · Country: **Germany** · Focus: **Ausbildung only**")
-    st.divider()
+    st.write("**Target:** 2027 · **Country:** Germany · **Focus:** Ausbildung")
     st.subheader("Secure Gmail connection")
-    st.warning("Never enter your Gmail password here. Connection uses Google's OAuth consent screen. The app creates drafts only; you review and send them in Gmail.")
-    if st.session_state.gmail_credentials:
-        st.success("Gmail is connected for this browser session.")
+    st.warning("Never enter your Gmail password or paste OAuth secrets into this app. Gmail access is used only to read recent messages and create drafts. The app does not send emails.")
+    if st.session_state.gmail_credentials_json:
+        st.success("Gmail is connected in this browser session.")
         if st.button("Disconnect Gmail"):
-            st.session_state.gmail_credentials = None
+            st.session_state.gmail_credentials_json = None
+            st.session_state.gmail_connected_email = None
+            st.success("Gmail disconnected from this app session.")
             st.rerun()
-        try:
-            service = gmail_service()
-            inbox = service.users().messages().list(userId="me", labelIds=["INBOX"], maxResults=10).execute().get("messages", [])
-            st.subheader("Recent inbox messages")
-            if not inbox:
-                st.caption("No recent inbox messages found.")
-            for msg in inbox:
-                details = service.users().messages().get(userId="me", id=msg["id"], format="metadata", metadataHeaders=["From", "Subject", "Date"]).execute()
-                headers = {h["name"].lower(): h["value"] for h in details.get("payload", {}).get("headers", [])}
-                st.write(f"**{headers.get('subject', '(No subject)')}**")
-                st.caption(f"From: {headers.get('from', 'Unknown')} · {headers.get('date', '')}")
-                st.write(details.get("snippet", ""))
-        except Exception as exc:
-            st.error("Could not read the inbox. You may need to reconnect Gmail.")
-            st.caption(str(exc))
-    else:
-        st.info("To enable Gmail, first configure Google OAuth credentials in Streamlit Cloud Secrets. Do not put credentials in GitHub files.")
-        st.markdown("**Required Streamlit secrets**")
-        st.code('''[google_oauth]\nclient_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"\nclient_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"''', language="toml")
-        st.markdown("**Then:** create a Google OAuth Web application, add this authorized redirect URI:\n`" + APP_URL + "`\nEnable the Gmail API, then add the two values above in Streamlit Cloud → App settings → Secrets.")
-        if st.button("Connect Gmail", type="primary"):
+        if st.button("Check Gmail connection"):
             try:
-                from google_auth_oauthlib.flow import Flow
-                flow = Flow.from_client_config(
-                    gmail_oauth_config(),
-                    scopes=GMAIL_SCOPES
-                )
-                flow.redirect_uri = APP_URL
-                auth_url, state = flow.authorization_url(
-                    access_type="offline",
-                    include_granted_scopes="true",
-                    prompt="consent"
-                )
-                st.session_state.gmail_oauth_state = state
-                st.markdown(f"[Continue to Google]({auth_url})")
-            except Exception as exc:
-                st.error("Google OAuth is not configured yet. Add the secrets shown above first.")
-                st.caption(str(exc))
+                profile = gmail_service().users().getProfile(userId="me").execute()
+                st.session_state.gmail_connected_email = profile.get("emailAddress", "")
+                st.success(f"Connected account: {st.session_state.gmail_connected_email}")
+            except Exception:
+                st.error("Gmail connection check failed. Disconnect and connect again.")
+        if st.button("Show recent inbox messages"):
+            try:
+                service = gmail_service()
+                messages = service.users().messages().list(userId="me", labelIds=["INBOX"], maxResults=10).execute().get("messages", [])
+                if not messages:
+                    st.info("No recent inbox messages found.")
+                for message in messages:
+                    detail = service.users().messages().get(userId="me", id=message["id"], format="metadata", metadataHeaders=["From", "Subject", "Date"]).execute()
+                    headers = {x["name"].lower(): x["value"] for x in detail.get("payload", {}).get("headers", [])}
+                    st.markdown(f"**{headers.get('subject', '(No subject)')}**")
+                    st.caption(f"From: {headers.get('from', 'Unknown')} · {headers.get('date', '')}")
+            except Exception:
+                st.error("Could not read the inbox. Reconnect Gmail and check Gmail API permissions.")
+    else:
+        st.info("Before connecting, complete the Google Cloud setup and Streamlit Secrets shown below.")
+        try:
+            auth_url = start_oauth()
+            st.link_button("Connect Gmail with Google", auth_url, type="primary")
+        except Exception as exc:
+            st.error("OAuth setup is not complete yet. Check the Secrets values below.")
+            st.caption(str(exc))
+        st.markdown("**Streamlit Cloud → App settings → Secrets**")
+        st.code('''[google_oauth]
+client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"
+client_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"
 
+[app]
+oauth_state_secret = "PASTE_A_LONG_RANDOM_SECRET_HERE"''', language="toml")
+        st.markdown("**Google Cloud checklist**")
+        st.markdown(
+            "1. Enable the **Gmail API** in the same Google Cloud project.\n"
+            "2. Configure the OAuth consent screen as **External** for a personal Gmail account.\n"
+            "3. While the app is in Testing, add the exact Gmail account you will use under **Audience → Test users**.\n"
+            "4. Create an OAuth client with type **Web application**.\n"
+            f"5. Add this exact authorized redirect URI: `{APP_URL}`\n"
+            "6. Copy the client ID and client secret into Streamlit Secrets, not into GitHub."
+        )
+        st.caption("Google may show an unverified-app warning while the OAuth app is in Testing. Only continue if the project and OAuth client are yours and you trust this app. For public production use, Google verification may be required for Gmail scopes.")
     st.divider()
-    st.caption("Privacy: Gmail access is limited to reading messages and creating drafts. The app does not send messages automatically. You can disconnect the session at any time.")
-    st.caption("Build timestamp: " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    st.caption("Privacy: the app does not send messages or run bulk email campaigns. It creates individual drafts for your review. Gmail authorization is held in the current app session; reconnect if the session resets.")
+    st.caption("Version 5.5 · Built " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
