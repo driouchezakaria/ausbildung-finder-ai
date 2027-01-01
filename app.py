@@ -1,7 +1,6 @@
 import base64
 import csv
 import hashlib
-import hmac
 import io
 import json
 import secrets as pysecrets
@@ -13,7 +12,7 @@ from urllib.parse import urlencode
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="DE Ausbildung Finder AI 5.5", page_icon="🇩🇪", layout="wide")
+st.set_page_config(page_title="DE Ausbildung Finder AI 5.6", page_icon="🇩🇪", layout="wide")
 
 APP_URL = "https://ausbildung-finder-ai-qdvktmehaxmkhseqlvdyjw.streamlit.app/"
 API_URL = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs"
@@ -60,30 +59,42 @@ def get_secret_config():
         ) from exc
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
-
-
-def make_signed_state() -> str:
+def _fernet_for_oauth_state():
+    """Create an authenticated-encryption helper from the private Streamlit secret."""
+    from cryptography.fernet import Fernet
     _, _, secret = get_secret_config()
-    payload = f"{pysecrets.token_urlsafe(24)}.{int(time.time())}"
-    signature = hmac.new(str(secret).encode(), payload.encode(), hashlib.sha256).digest()
-    return b64url(payload.encode()) + "." + b64url(signature)
+    key = base64.urlsafe_b64encode(hashlib.sha256(str(secret).encode("utf-8")).digest())
+    return Fernet(key)
 
 
-def validate_signed_state(state: str) -> bool:
+def make_signed_state(code_verifier: str) -> str:
+    """Carry the PKCE verifier safely through Google's redirect without session state."""
+    payload = json.dumps({
+        "nonce": pysecrets.token_urlsafe(24),
+        "issued_at": int(time.time()),
+        "code_verifier": code_verifier,
+    }, separators=(",", ":")).encode("utf-8")
+    # Fernet encrypts and authenticates the payload; the verifier is not exposed in the URL.
+    return _fernet_for_oauth_state().encrypt(payload).decode("ascii")
+
+
+def code_verifier_from_state(state: str) -> str:
+    """Decrypt and validate the short-lived OAuth state, returning its PKCE verifier."""
+    from cryptography.fernet import InvalidToken
     try:
-        _, _, secret = get_secret_config()
-        encoded_payload, encoded_signature = state.split(".", 1)
-        payload = base64.urlsafe_b64decode(encoded_payload + "=" * (-len(encoded_payload) % 4)).decode()
-        signature = base64.urlsafe_b64decode(encoded_signature + "=" * (-len(encoded_signature) % 4))
-        expected = hmac.new(str(secret).encode(), payload.encode(), hashlib.sha256).digest()
-        nonce, issued_at = payload.rsplit(".", 1)
-        age = int(time.time()) - int(issued_at)
-        return bool(nonce) and 0 <= age <= 900 and hmac.compare_digest(signature, expected)
-    except Exception:
-        return False
-
+        payload = _fernet_for_oauth_state().decrypt(state.encode("ascii"), ttl=900)
+        data = json.loads(payload.decode("utf-8"))
+        issued_at = int(data["issued_at"])
+        age = int(time.time()) - issued_at
+        verifier = data["code_verifier"]
+        nonce = data["nonce"]
+        if not nonce or not isinstance(verifier, str) or not (43 <= len(verifier) <= 128):
+            raise ValueError("Invalid OAuth state contents")
+        if not (0 <= age <= 900):
+            raise ValueError("OAuth state expired")
+        return verifier
+    except (InvalidToken, KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("OAuth state is invalid or expired. Start Connect Gmail again.") from exc
 
 def oauth_client_config():
     client_id, client_secret, _ = get_secret_config()
@@ -132,31 +143,23 @@ def complete_oauth_callback():
         st.session_state.gmail_notice = "Google returned an incomplete authorization response. Start Connect Gmail again."
         st.query_params.clear()
         return
-    if not validate_signed_state(returned_state):
-        st.session_state.gmail_notice = "OAuth state validation failed or expired. Start Connect Gmail again."
-        st.query_params.clear()
-        return
     try:
         from google_auth_oauthlib.flow import Flow
-        
-
+        code_verifier = code_verifier_from_state(returned_state)
         flow = Flow.from_client_config(
-            oauth_client_config(),
-            scopes=GMAIL_SCOPES,
-            state=returned_state,
+            oauth_client_config(), scopes=GMAIL_SCOPES,
+            state=returned_state, code_verifier=code_verifier
         )
-
         flow.redirect_uri = APP_URL
         flow.fetch_token(code=code)
-        
         creds = flow.credentials
-        st.session_state.gmail_credentials_json = creds.to_json() 
-        st.session_state.gmail_notice = (
-            "Gmail connected successfully. You can create drafts and review recent messages."
-        )
+        st.session_state.gmail_credentials_json = creds.to_json()
+        st.session_state.gmail_notice = "Gmail connected successfully. You can create drafts and review recent messages."
     except Exception as exc:
+        # Show the exception class for diagnosis, but never expose token/code contents.
         st.session_state.gmail_notice = (
-            f"OAuth error: {type(exc).__name__}: {exc}"
+            f"Google authorization failed ({type(exc).__name__}). "
+            "Start Connect Gmail again; if it repeats, check the Streamlit logs and OAuth settings."
         )
     finally:
         st.query_params.clear()
@@ -164,25 +167,18 @@ def complete_oauth_callback():
 
 def start_oauth():
     from google_auth_oauthlib.flow import Flow
-
-    state = make_signed_state()
-
+    # Explicit PKCE verifier; encrypted inside OAuth state so it survives a new Streamlit session.
+    code_verifier = pysecrets.token_urlsafe(64)
+    state = make_signed_state(code_verifier)
     flow = Flow.from_client_config(
-        oauth_client_config(),
-        scopes=GMAIL_SCOPES,
-        state=state
+        oauth_client_config(), scopes=GMAIL_SCOPES,
+        state=state, code_verifier=code_verifier
     )
-
     flow.redirect_uri = APP_URL
-
     auth_url, _ = flow.authorization_url(
-        access_type="offline",
-        include_granted_scopes="true",
-        prompt="consent"
+        access_type="offline", include_granted_scopes="true", prompt="consent"
     )
-
     return auth_url
-
 
 
 def first_value(obj, keys, default=""):
@@ -284,7 +280,7 @@ def show_notice():
 # so the callback does not depend on Streamlit session_state surviving Google's redirect.
 complete_oauth_callback()
 
-st.title("🇩🇪 DE Ausbildung Finder AI 5.5")
+st.title("🇩🇪 DE Ausbildung Finder AI 5.6")
 st.caption("Germany-wide Ausbildung search · Target intake: 2027 · Gmail drafts only")
 show_notice()
 
@@ -472,4 +468,4 @@ oauth_state_secret = "PASTE_A_LONG_RANDOM_SECRET_HERE"''', language="toml")
         st.caption("Google may show an unverified-app warning while the OAuth app is in Testing. Only continue if the project and OAuth client are yours and you trust this app. For public production use, Google verification may be required for Gmail scopes.")
     st.divider()
     st.caption("Privacy: the app does not send messages or run bulk email campaigns. It creates individual drafts for your review. Gmail authorization is held in the current app session; reconnect if the session resets.")
-    st.caption("Version 5.5 · Built " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    st.caption("Version 5.6 · Built " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))

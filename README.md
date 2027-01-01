@@ -1,4 +1,4 @@
-# DE Ausbildung Finder AI 5.5
+# DE Ausbildung Finder AI 5.6
 
 Streamlit app to search Ausbildung vacancies in Germany, save selected opportunities, track application progress, export/import a CSV tracker, and prepare individual Gmail drafts for manual review.
 
@@ -8,7 +8,7 @@ Streamlit app to search Ausbildung vacancies in Germany, save selected opportuni
 - Save and track selected vacancies.
 - Export and re-import the application tracker as CSV.
 - Connect Gmail using Google OAuth; create drafts and optionally read recent inbox message metadata.
-- OAuth state is signed and time-limited, so the callback does not rely on Streamlit session state surviving the Google redirect.
+- OAuth state is encrypted, authenticated, and time-limited. It carries the PKCE verifier securely through the Google redirect without relying on Streamlit session state.
 - No automatic sending and no bulk email functionality.
 
 ## Run locally
@@ -26,10 +26,10 @@ client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"
 client_secret = "YOUR_GOOGLE_OAUTH_CLIENT_SECRET"
 
 [app]
-oauth_state_secret = "YOUR_LONG_RANDOM_SECRET"
+oauth_state_secret = "YOUR_LONG_RANDOM_SECRET_AT_LEAST_32_CHARS"
 ```
 
-Generate a random state secret with a password manager or a secure random generator. Keep it private.
+Generate a long random state secret (at least 32 characters) with a password manager or secure random generator. Keep it private. The app derives an authenticated-encryption key from this secret; do not change it during an active OAuth attempt.
 
 ## Google OAuth setup
 1. Use a Google Cloud project you control and enable the Gmail API.
@@ -46,3 +46,10 @@ Generate a random state secret with a password manager or a secure random genera
 - Saved application data and Gmail credentials are session-based. Export the CSV tracker regularly; reconnect Gmail if the app session resets.
 - Gmail drafts are not sent by the app. Review every recipient and message and send manually in Gmail.
 - Google OAuth credentials must remain in Streamlit Secrets, never in source code or GitHub.
+
+
+## Version 5.6 OAuth fix
+- Creates an explicit PKCE verifier for each Google authorization attempt.
+- Encrypts the verifier inside the short-lived OAuth state using Fernet, so the callback can recover it even if Streamlit starts a new session.
+- Requires `cryptography` (included in `requirements.txt`).
+- Gmail credentials remain in the current Streamlit browser session; reconnect after a session reset.
