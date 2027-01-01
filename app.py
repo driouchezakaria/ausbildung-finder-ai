@@ -138,12 +138,30 @@ def complete_oauth_callback():
         return
     try:
         from google_auth_oauthlib.flow import Flow
-        flow = Flow.from_client_config(oauth_client_config(), scopes=GMAIL_SCOPES, state=returned_state)
+        
+        code_verifier = st.session_state.get("gmail_code_verifier")
+
+        if not code_verifier:
+            raise ValueError(
+                "Missing Gmail OAuth code verifier. Please reconnect."
+            )
+
+        flow = Flow.from_client_config(
+            oauth_client_config(),
+            scopes=GMAIL_SCOPES,
+            state=returned_state,
+            code_verifier=code_verifier
+        )
+
         flow.redirect_uri = APP_URL
         flow.fetch_token(code=code)
+        
         creds = flow.credentials
-        st.session_state.gmail_credentials_json = creds.to_json()
-        st.session_state.gmail_notice = "Gmail connected successfully. You can create drafts and review recent messages."
+        st.session_state.gmail_credentials_json = creds.to_json() 
+        st.session_state.gmail_code_verifier = None
+        st.session_state.gmail_notice = (
+            "Gmail connected successfully. You can create drafts and review recent messages."
+        )
     except Exception as exc:
         st.session_state.gmail_notice = (
             f"OAuth error: {type(exc).__name__}: {exc}"
@@ -151,15 +169,30 @@ def complete_oauth_callback():
     finally:
         st.query_params.clear()
 
+
 def start_oauth():
     from google_auth_oauthlib.flow import Flow
+
     state = make_signed_state()
-    flow = Flow.from_client_config(oauth_client_config(), scopes=GMAIL_SCOPES, state=state)
-    flow.redirect_uri = APP_URL
-    auth_url, _ = flow.authorization_url(
-        access_type="offline", include_granted_scopes="true", prompt="consent"
+
+    flow = Flow.from_client_config(
+        oauth_client_config(),
+        scopes=GMAIL_SCOPES,
+        state=state,
+        autogenerate_code_verifier=True
     )
+
+    flow.redirect_uri = APP_URL
+
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent"
+    )
+
+    st.session_state.gmail_code_verifier = flow.code_verifier
     return auth_url
+
 
 
 def first_value(obj, keys, default=""):
