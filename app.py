@@ -144,8 +144,10 @@ def complete_oauth_callback():
         creds = flow.credentials
         st.session_state.gmail_credentials_json = creds.to_json()
         st.session_state.gmail_notice = "Gmail connected successfully. You can create drafts and review recent messages."
-    except Exception:
-        st.session_state.gmail_notice = "Google authorization could not be completed. Check the redirect URI, Gmail API, and OAuth client settings."
+   except Exception as exc:
+    st.session_state.gmail_notice = (
+        f"OAuth error: {type(exc).__name__}: {exc}"
+    )
     finally:
         st.query_params.clear()
 
