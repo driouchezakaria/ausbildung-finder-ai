@@ -109,6 +109,28 @@ def normalize(j):
     return {"id":ref or f"{company}|{title}|{jobloc(j)}","title":title,"company":company,"location":jobloc(j),"published":str(first(j,["datumErsteVeroeffentlichung","aktuelleVeroeffentlichungsdatum"],"Not specified")),"url":url,"company_website":str(first(j,["arbeitgeberUrl","homepage","website"],""))}
 
 EMAIL_RE=re.compile(r"(?i)(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])")
+def find_company_website(company):
+    if not company or company == "Company not specified":
+        return "", "Company name unavailable."
+
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(
+                f'"{company}" official website Germany',
+                max_results=5
+            ))
+
+        for result in results:
+            url = result.get("href", "")
+            parsed = urlparse(url)
+
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                return url, "Website found — verify it belongs to the employer."
+
+        return "", "No official website found."
+
+    except Exception:
+        return "", "Search temporarily unavailable."
 def find_emails(site):
     site=(site or "").strip()
     if not site: return [],"Enter the employer's official website first."
