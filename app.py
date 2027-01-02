@@ -242,12 +242,26 @@ elif page=="My applications":
         with st.container(border=True):
             st.markdown(f"**{item.get('company','Company')} — {item.get('title','Ausbildung')}**"); st.caption(item.get("location",""))
             item["status"]=st.selectbox("Application status",STATUSES,index=STATUSES.index(item.get("status")) if item.get("status") in STATUSES else 0,key=f"status{ident}")
-            item["company_website"]=st.text_input("Official employer website",value=item.get("company_website",""),key=f"website{ident}",placeholder="https://www.company.de")
+             if st.button("🔎 Find official company website",key=f"site{ident}"):
+                with st.spinner("Searching for the company website..."):
+                    website,note=find_company_website(item.get("company",""))
+                if website:
+                    item["company_website"]=website
+                    st.session_state[f"website{ident}"]=website
+                st.session_state[f"note{ident}"]=note
+
+            item["company_website"]=st.text_input(
+                "Official employer website — verify before scanning",
+                value=item.get("company_website",""),
+                key=f"website{ident}",
+                placeholder="https://www.company.de"
+            )
+
             if st.button("Find public company emails",key=f"find{ident}"):
                 with st.spinner("Checking public contact pages..."):
-                   site = item.get("company_website","").strip() or item.get("url","").strip()
-                   emails,note = find_emails(site)
-                st.session_state[f"emails{ident}"]=emails; st.session_state[f"note{ident}"]=note
+                    emails,note=find_emails(item["company_website"])
+                st.session_state[f"emails{ident}"]=emails
+                st.session_state[f"note{ident}"]=note
             if st.session_state.get(f"note{ident}"): st.caption(st.session_state[f"note{ident}"])
             options=st.session_state.get(f"emails{ident}",[])
             if options:
