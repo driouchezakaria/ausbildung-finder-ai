@@ -242,7 +242,7 @@ elif page=="My applications":
         with st.container(border=True):
             st.markdown(f"**{item.get('company','Company')} — {item.get('title','Ausbildung')}**"); st.caption(item.get("location",""))
             item["status"]=st.selectbox("Application status",STATUSES,index=STATUSES.index(item.get("status")) if item.get("status") in STATUSES else 0,key=f"status{ident}")
-             if st.button("🔎 Find official company website",key=f"site{ident}"):
+            if st.button("🔎 Find official company website",key=f"site{ident}"):
                 with st.spinner("Searching for the company website..."):
                     website,note=find_company_website(item.get("company",""))
                 if website:
