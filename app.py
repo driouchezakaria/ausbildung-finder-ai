@@ -105,6 +105,8 @@ def normalize(j):
     company=str(first(j,["firma","arbeitgeber"],"Company not specified"))
     url=str(first(j,["externeUrl","arbeitsagenturUrl"],""))
     if not url and ref: url="https://www.arbeitsagentur.de/jobsuche/suche?"+urlencode({"was":title})
+    st.write("DEBUG — Employer data:")    
+    st.json(j)
     return {"id":ref or f"{company}|{title}|{jobloc(j)}","title":title,"company":company,"location":jobloc(j),"published":str(first(j,["datumErsteVeroeffentlichung","aktuelleVeroeffentlichungsdatum"],"Not specified")),"url":url,"company_website":str(first(j,["arbeitgeberUrl","homepage","website"],""))}
 
 EMAIL_RE=re.compile(r"(?i)(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])")
