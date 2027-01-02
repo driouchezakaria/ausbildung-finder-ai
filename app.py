@@ -224,7 +224,8 @@ elif page=="My applications":
             item["company_website"]=st.text_input("Official employer website",value=item.get("company_website",""),key=f"website{ident}",placeholder="https://www.company.de")
             if st.button("Find public company emails",key=f"find{ident}"):
                 with st.spinner("Checking public contact pages..."):
-                    emails,note=find_emails(item["company_website"])
+                   site = item.get("company_website","").strip() or item.get("url","").strip()
+                   emails,note = find_emails(site)
                 st.session_state[f"emails{ident}"]=emails; st.session_state[f"note{ident}"]=note
             if st.session_state.get(f"note{ident}"): st.caption(st.session_state[f"note{ident}"])
             options=st.session_state.get(f"emails{ident}",[])
