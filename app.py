@@ -4,6 +4,7 @@ from email.mime.text import MIMEText
 from urllib.parse import urlencode, urljoin, urlparse
 import ipaddress, socket
 import requests
+from ddgs import DDGS
 import streamlit as st
 
 st.set_page_config(page_title="DE Ausbildung Finder AI 6.0", page_icon="🇩🇪", layout="wide")
