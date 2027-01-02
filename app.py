@@ -129,7 +129,7 @@ def find_emails(site):
     found=set(); checked=0
     for path in ["","kontakt","kontakt/","contact","contact/","impressum","imprint","karriere","jobs","ausbildung"]:
         try:
-            r=requests.get(urljoin(root,path),timeout=8,headers={"User-Agent":"DE-Ausbildung-Finder-AI/6.0"})
+            r=requests.get(urljoin(root,path),timeout=8,headers={"User-Agent":"DE-Ausbildung-Finder-AI/6.1"})
             if r.status_code!=200 or (urlparse(r.url).hostname or "").lower()!=host or "text/html" not in r.headers.get("content-type","").lower(): continue
             checked+=1; found.update(x.strip(".,;:()[]{}<>").lower() for x in EMAIL_RE.findall(r.text[:800000]))
             found.update(x.lower() for x in re.findall(r"(?i)mailto:([^\"'? >]+)",r.text))
