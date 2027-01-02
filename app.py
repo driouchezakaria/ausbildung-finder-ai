@@ -109,6 +109,7 @@ def normalize(j):
     return {"id":ref or f"{company}|{title}|{jobloc(j)}","title":title,"company":company,"location":jobloc(j),"published":str(first(j,["datumErsteVeroeffentlichung","aktuelleVeroeffentlichungsdatum"],"Not specified")),"url":url,"company_website":str(first(j,["arbeitgeberUrl","homepage","website"],""))}
 
 EMAIL_RE=re.compile(r"(?i)(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])")
+
 def find_company_website(company):
     if not company or company == "Company not specified":
         return "", "Company name unavailable."
@@ -116,13 +117,14 @@ def find_company_website(company):
     try:
         with DDGS() as ddgs:
             results = list(ddgs.text(
-                f'"{company}" official website Germany',
-                max_results=5
+                f"{company} official website Germany",
+                max_results=10
             ))
 
-          company_words = [
+        company_words = [
             word for word in re.findall(r"[a-z0-9]+", company.lower())
-            if len(word) > 3 and word not in ("gmbh", "group", "company")
+            if len(word) > 3
+            and word not in ("gmbh", "group", "company")
         ]
 
         for result in results:
@@ -136,13 +138,17 @@ def find_company_website(company):
             title = result.get("title", "").lower()
             body = result.get("body", "").lower()
 
-            if any(word in domain or word in title or word in body
-                   for word in company_words):
+            if any(
+                word in domain or word in title or word in body
+                for word in company_words
+            ):
                 return url, "Possible company website found — verify before scanning."
-        return "", "No official website found."
+
+        return "", "No matching company website found."
 
     except Exception:
         return "", "Search temporarily unavailable."
+
 def find_emails(site):
     site=(site or "").strip()
     if not site: return [],"Enter the employer's official website first."
