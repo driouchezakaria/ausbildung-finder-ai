@@ -120,13 +120,25 @@ def find_company_website(company):
                 max_results=5
             ))
 
+          company_words = [
+            word for word in re.findall(r"[a-z0-9]+", company.lower())
+            if len(word) > 3 and word not in ("gmbh", "group", "company")
+        ]
+
         for result in results:
             url = result.get("href", "")
             parsed = urlparse(url)
 
-            if parsed.scheme in ("http", "https") and parsed.netloc:
-                return url, "Website found — verify it belongs to the employer."
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                continue
 
+            domain = parsed.hostname.lower()
+            title = result.get("title", "").lower()
+            body = result.get("body", "").lower()
+
+            if any(word in domain or word in title or word in body
+                   for word in company_words):
+                return url, "Possible company website found — verify before scanning."
         return "", "No official website found."
 
     except Exception:
