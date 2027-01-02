@@ -166,7 +166,7 @@ def csvdata(rows):
     return f.getvalue().encode("utf-8-sig")
 
 callback()
-st.title("🇩🇪 DE Ausbildung Finder AI 6.0")
+st.title("DE Ausbildung Finder AI 6.1")
 st.caption("Germany-wide Ausbildung search · Target intake 2027 · Personalised Gmail drafts · You approve every send")
 if st.session_state.notice: st.info(st.session_state.notice); st.session_state.notice=None
 page=st.sidebar.radio("Navigation",["Dashboard","Find opportunities","My applications","Inbox intelligence","Gmail & Settings"])
